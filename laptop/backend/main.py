@@ -9,6 +9,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+try:
+    import yaml
+except Exception:
+    yaml = None
 from typing import Any, Dict, List, Optional
 
 # Позволяет запускать как `uvicorn backend.main:app` из корня,
@@ -18,6 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -34,6 +40,15 @@ from backend.preview import render_pages_png
 
 app = FastAPI(title="Графдзеркало — плоттер-конспект", version="1.0.0")
 
+# CORS — разрешаем доступ с локальной сети (смартфон, другие устройства)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # в продакшене ограничить конкретными IP
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # ---------- глобальное состояние ----------
 grbl = GrblLink()
 job_queue = JobQueue()
@@ -46,9 +61,41 @@ def _status_cb(status):
     latest_status["state"] = status.state
     latest_status["progress"] = status.progress
     latest_status["message"] = status.message
+    # Синхронизируем прогресс с текущей джобой
+    job_queue.update_progress(
+        line=status.line,
+        total=status.total,
+        status=JobStatus.RUNNING if status.state == MachineState.RUN else 
+               JobStatus.PAUSED if status.state == MachineState.HOLD else
+               JobStatus.DONE if status.state == MachineState.IDLE and job_queue.current() else
+               JobStatus.ERROR,
+        message=status.message
+    )
+    # Если джоба завершилась (IDLE и прогресс 100% или STOP)
+    if status.state == MachineState.IDLE and job_queue.current():
+        current = job_queue.current()
+        if current.status == JobStatus.RUNNING and status.progress >= 100.0:
+            job_queue.update_progress(
+                line=status.total, total=status.total,
+                status=JobStatus.DONE, message="Завершено"
+            )
 
 
 grbl.on_status = _status_cb
+
+
+# ---------- колбек для процессора очереди ----------
+def _job_processor(job: Job) -> None:
+    """Запустить стриминг G-code для джобы."""
+    # Сбрасываем прогресс
+    job_queue.update_progress(line=0, total=1, status=JobStatus.RUNNING, message="Запуск...")
+    # Стримим
+    res = grbl.stream_gcode(job.gcode)
+    if not res.get("ok"):
+        job_queue.update_progress(line=0, total=1, status=JobStatus.ERROR, message=res.get("error", "Ошибка стриминга"))
+
+
+job_queue.set_processor_callback(_job_processor)
 
 # ---------- вспомогательная сериализация ----------
 def _stroke_to_dict(stroke) -> Dict[str, Any]:
@@ -91,6 +138,12 @@ class LayoutRequest(BaseModel):
     margin_top_mm: Optional[float] = None
     margin_bottom_mm: Optional[float] = None
     red_line_indent_mm: Optional[float] = None
+    baseline_shift_mm: Optional[float] = None
+    scale_x: Optional[float] = None
+    scale_y: Optional[float] = None
+    handwriting_jitter_mm: Optional[float] = None
+    baseline_jitter_mm: Optional[float] = None
+    render_mode: Optional[str] = None  # contour | centerline | hershey
 
 
 class GCodeRequest(BaseModel):
@@ -108,6 +161,10 @@ class JogRequest(BaseModel):
     axis: str = "X"
     mm: float = 10.0
     feed: Optional[float] = None
+
+
+class RawCmd(BaseModel):
+    cmd: str
 
 
 # ---------- шрифты и пресеты ----------
@@ -131,6 +188,18 @@ def api_fonts():
         ],
         "default": default_font(FONTS_DIR).name if default_font(FONTS_DIR) else None,
     }
+
+
+@app.post("/api/fonts/upload")
+async def api_fonts_upload(file: UploadFile = File(...)):
+    """Загрузить свой шрифт в папку fonts/."""
+    if not file.filename.lower().endswith((".ttf", ".otf")):
+        raise HTTPException(status_code=400, detail="Нужен файл .ttf или .otf")
+    dest = os.path.join(FONTS_DIR, file.filename)
+    contents = await file.read()
+    with open(dest, "wb") as fh:
+        fh.write(contents)
+    return {"ok": True, "filename": file.filename, "path": dest}
 
 
 @app.get("/api/presets")
@@ -165,6 +234,8 @@ def api_presets():
 # ---------- разметка ----------
 @app.post("/api/layout")
 def api_layout(req: LayoutRequest):
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="Текст конспекта не может быть пустым")
     presets = {p.id: p for p in load_presets(PRESETS_DIR)}
     if req.preset_id not in presets:
         raise HTTPException(status_code=404, detail=f"Пресет {req.preset_id} не найден")
@@ -174,7 +245,8 @@ def api_layout(req: LayoutRequest):
     for field_name in ("font_size_mm", "line_height_mm", "tracking_mm", "word_spacing_mm",
                        "slant_deg", "cell_size_mm", "line_spacing_mm", "margin_left_mm",
                        "margin_right_mm", "margin_top_mm", "margin_bottom_mm",
-                       "red_line_indent_mm", "font_name"):
+                       "red_line_indent_mm", "font_name", "baseline_shift_mm", "scale_x", "scale_y",
+                       "handwriting_jitter_mm", "baseline_jitter_mm", "render_mode"):
         val = getattr(req, field_name)
         if val is not None:
             setattr(preset, field_name, val)
@@ -253,7 +325,8 @@ def api_serial_ports():
 
 @app.post("/api/serial/connect")
 def api_serial_connect(req: SerialConnect):
-    res = grbl.connect(port=req.port, baudrate=req.baudrate)
+    port = req.port or CONFIG.serial.port or ""
+    res = grbl.connect(port=port, baudrate=req.baudrate)
     return res
 
 
@@ -320,6 +393,349 @@ def api_serial_pen_down():
 @app.post("/api/serial/pen_up")
 def api_serial_pen_up():
     return grbl.pen_up()
+
+
+@app.post("/api/serial/raw")
+def api_serial_raw(req: RawCmd):
+    """Отправить произвольную G-команду (для теста оси Z)."""
+    return grbl.send_raw(req.cmd)
+
+
+# ---------- Job Queue API ----------
+class JobCreateRequest(BaseModel):
+    name: str = "plot"
+    gcode: str
+    auto_start: bool = True
+
+
+@app.post("/api/jobs")
+def api_jobs_create(req: JobCreateRequest):
+    """Создать новую задачу печати."""
+    job = job_queue.add(req.name, req.gcode)
+    if req.auto_start:
+        job_queue.start_job(job.id)
+    return {"ok": True, "job": {
+        "id": job.id,
+        "name": job.name,
+        "status": job.status,
+        "progress": job.progress,
+        "created_at": job.created_at,
+    }}
+
+
+@app.get("/api/jobs")
+def api_jobs_list():
+    """Список всех задач."""
+    jobs = job_queue.list()
+    return {"jobs": [
+        {
+            "id": j.id,
+            "name": j.name,
+            "status": j.status,
+            "progress": j.progress,
+            "line": j.line,
+            "total": j.total,
+            "message": j.message,
+            "created_at": j.created_at,
+            "started_at": j.started_at,
+            "finished_at": j.finished_at,
+        }
+        for j in jobs
+    ]}
+
+
+@app.get("/api/jobs/{job_id}")
+def api_jobs_get(job_id: str):
+    """Получить детали задачи."""
+    job = job_queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {
+        "id": job.id,
+        "name": job.name,
+        "gcode": job.gcode,
+        "status": job.status,
+        "progress": job.progress,
+        "line": job.line,
+        "total": job.total,
+        "message": job.message,
+        "created_at": job.created_at,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+    }
+
+
+@app.post("/api/jobs/{job_id}/start")
+def api_jobs_start(job_id: str):
+    """Запустить задачу из очереди."""
+    ok = job_queue.start_job(job_id)
+    if not ok:
+        job = job_queue.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=400, detail="Job cannot be started (not queued)")
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/stop")
+def api_jobs_stop(job_id: str):
+    """Остановить задачу."""
+    job = job_queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job_queue.current() and job_queue.current().id == job_id:
+        grbl.stop()
+    job_queue.update_progress(job.line, job.total, JobStatus.STOPPED, "Остановлено пользователем")
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/pause")
+def api_jobs_pause(job_id: str):
+    """Поставить задачу на паузу."""
+    job = job_queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job_queue.current() and job_queue.current().id == job_id:
+        grbl.pause()
+    job_queue.pause_current()
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def api_jobs_resume(job_id: str):
+    """Возобновить задачу."""
+    job = job_queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job_queue.current() and job_queue.current().id == job_id:
+        grbl.resume()
+    job_queue.resume_current()
+    return {"ok": True}
+
+
+@app.get("/api/jobs/current")
+def api_jobs_current():
+    """Текущая выполняющаяся задача."""
+    job = job_queue.current()
+    if not job:
+        return {"job": None}
+    return {
+        "job": {
+            "id": job.id,
+            "name": job.name,
+            "status": job.status,
+            "progress": job.progress,
+            "line": job.line,
+            "total": job.total,
+            "message": job.message,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+        }
+    }
+
+
+# ---------- Калибровка и тест ориентации ----------
+class CalibrationRequest(BaseModel):
+    """Тестовый текст для проверки ориентации."""
+    text: str = "ABC АБВ 123"
+    preset_id: str = "notebook_grid_5mm"
+    font_size_mm: float = 10.0
+
+
+@app.post("/api/calibration/test")
+def api_calibration_test(req: CalibrationRequest):
+    """Сгенерировать G-code для теста ориентации (печатает тестовый текст)."""
+    presets = {p.id: p for p in load_presets(PRESETS_DIR)}
+    if req.preset_id not in presets:
+        raise HTTPException(status_code=404, detail=f"Пресет {req.preset_id} не найден")
+    preset = presets[req.preset_id]
+    preset.font_size_mm = req.font_size_mm
+    
+    font_path = find_font(FONTS_DIR, preset.font_name or "")
+    if not font_path:
+        df = default_font(FONTS_DIR)
+        font_path = df.path if df else ""
+    
+    engine = LayoutEngine(preset, font_path)
+    result = engine.layout(req.text)
+    
+    gen = GCodeGenerator()
+    filename = f"calib_{int(time.time())}.nc"
+    gcode_res = gen.generate(result.pages, filename=filename, job_name="calibration")
+    
+    return {
+        "ok": True,
+        "gcode": gcode_res.gcode,
+        "filename": gcode_res.filename,
+        "line_count": gcode_res.line_count,
+        "machine_config": {
+            "origin_corner": CONFIG.machine.origin_corner,
+            "y_inverted": CONFIG.machine.y_inverted,
+            "x_inverted": CONFIG.machine.x_inverted,
+            "work_width_mm": CONFIG.machine.work_width_mm,
+            "work_height_mm": CONFIG.machine.work_height_mm,
+        },
+        "preview_svg": result.preview_svg,
+    }
+
+
+@app.get("/api/calibration/config")
+def api_calibration_config():
+    """Текущие настройки машины для калибровки."""
+    return {
+        "machine": {
+            "origin_corner": CONFIG.machine.origin_corner,
+            "y_inverted": CONFIG.machine.y_inverted,
+            "x_inverted": CONFIG.machine.x_inverted,
+            "work_width_mm": CONFIG.machine.work_width_mm,
+            "work_height_mm": CONFIG.machine.work_height_mm,
+            "steps_per_mm_x": CONFIG.machine.steps_per_mm_x,
+            "steps_per_mm_y": CONFIG.machine.steps_per_mm_y,
+        },
+        "pen": {
+            "mode": CONFIG.pen.mode,
+            "z_down_mm": CONFIG.pen.z_down_mm,
+            "z_up_mm": CONFIG.pen.z_up_mm,
+            "pen_inverted": CONFIG.pen.pen_inverted,
+        },
+        "presets": [
+            {"id": p.id, "name": p.name, "kind": p.kind}
+            for p in load_presets(PRESETS_DIR)
+        ],
+    }
+
+
+@app.post("/api/calibration/config")
+def api_calibration_config_set(updates: dict):
+    """Обновить настройки машины (origin_corner, y_inverted, x_inverted) и сохранить в config.yaml."""
+    import re
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        
+        # Обновляем в памяти
+        machine_updates = {}
+        for key in ("origin_corner", "y_inverted", "x_inverted", "work_width_mm", "work_height_mm",
+                    "steps_per_mm_x", "steps_per_mm_y"):
+            if key in updates:
+                machine_updates[key] = updates[key]
+                setattr(CONFIG.machine, key, updates[key])
+        
+        pen_updates = {}
+        for key in ("mode", "z_down_mm", "z_up_mm", "pen_inverted"):
+            if key in updates:
+                pen_updates[key] = updates[key]
+                setattr(CONFIG.pen, key, updates[key])
+        
+        # Сохраняем в YAML
+        if yaml is not None:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                data = yaml.safe_load(fh) or {}
+            if "machine" not in data:
+                data["machine"] = {}
+            if "pen" not in data:
+                data["pen"] = {}
+            data["machine"].update(machine_updates)
+            data["pen"].update(pen_updates)
+            with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(data, fh, allow_unicode=True, sort_keys=False)
+        
+        return {"ok": True, "updated": {**machine_updates, **pen_updates}}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------- Комбинированный endpoint: текст → layout → gcode → job ----------
+class FullPipelineRequest(BaseModel):
+    text: str
+    preset_id: str = "notebook_grid_5mm"
+    font_name: Optional[str] = None
+    font_size_mm: Optional[float] = None
+    line_height_mm: Optional[float] = None
+    tracking_mm: Optional[float] = None
+    word_spacing_mm: Optional[float] = None
+    slant_deg: Optional[float] = None
+    cell_size_mm: Optional[float] = None
+    line_spacing_mm: Optional[float] = None
+    margin_left_mm: Optional[float] = None
+    margin_right_mm: Optional[float] = None
+    margin_top_mm: Optional[float] = None
+    margin_bottom_mm: Optional[float] = None
+    red_line_indent_mm: Optional[float] = None
+    baseline_shift_mm: Optional[float] = None
+    scale_x: Optional[float] = None
+    scale_y: Optional[float] = None
+    handwriting_jitter_mm: Optional[float] = None
+    baseline_jitter_mm: Optional[float] = None
+    render_mode: Optional[str] = None  # contour | centerline | hershey
+    job_name: Optional[str] = "plot"
+    auto_start: bool = True
+
+
+@app.post("/api/pipeline")
+def api_full_pipeline(req: FullPipelineRequest):
+    """Полный конвейер: текст → разметка → G-code → очередь → (авто)запуск."""
+    # 1. Layout
+    if not req.text or not req.text.strip():
+        raise HTTPException(status_code=400, detail="Текст конспекта не может быть пустым")
+    presets = {p.id: p for p in load_presets(PRESETS_DIR)}
+    if req.preset_id not in presets:
+        raise HTTPException(status_code=404, detail=f"Пресет {req.preset_id} не найден")
+    preset = presets[req.preset_id]
+
+    for field_name in ("font_size_mm", "line_height_mm", "tracking_mm", "word_spacing_mm",
+                       "slant_deg", "cell_size_mm", "line_spacing_mm", "margin_left_mm",
+                       "margin_right_mm", "margin_top_mm", "margin_bottom_mm",
+                       "red_line_indent_mm", "font_name", "baseline_shift_mm", "scale_x", "scale_y",
+                       "handwriting_jitter_mm", "baseline_jitter_mm", "render_mode"):
+        val = getattr(req, field_name)
+        if val is not None:
+            setattr(preset, field_name, val)
+
+    font_path = find_font(FONTS_DIR, preset.font_name or req.font_name or "")
+    if not font_path:
+        df = default_font(FONTS_DIR)
+        font_path = df.path if df else ""
+        preset.font_name = (df.name if df else "")
+
+    engine = LayoutEngine(preset, font_path)
+    result = engine.layout(req.text)
+
+    # 2. G-code
+    gen = GCodeGenerator()
+    filename = f"job_{req.job_name or 'plot'}_{int(time.time())}.nc"
+    gcode_res = gen.generate(result.pages, filename=filename, job_name=req.job_name or "plot")
+
+    # 3. Создаём джобу
+    job = job_queue.add(req.job_name or "plot", gcode_res.gcode)
+
+    # 4. Автозапуск
+    if req.auto_start:
+        job_queue.start_job(job.id)
+
+    return {
+        "ok": True,
+        "layout": {
+            "page_count": result.page_count,
+            "total_chars": result.total_chars,
+            "total_strokes": result.total_strokes,
+            "est_time_min": result.est_time_min,
+            "preview_svg": result.preview_svg,
+        },
+        "gcode": {
+            "filename": gcode_res.filename,
+            "path": gcode_res.path,
+            "line_count": gcode_res.line_count,
+            "est_time_min": gcode_res.est_time_min,
+            "mm_total": gcode_res.mm_total,
+        },
+        "job": {
+            "id": job.id,
+            "name": job.name,
+            "status": job.status,
+            "progress": job.progress,
+        }
+    }
 
 
 # ---------- WebSocket ----------
@@ -403,6 +819,28 @@ def api_config_yaml():
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
             return fh.read()
     return "# config.yaml не найден — используются значения по умолчанию"
+
+
+@app.post("/api/config/set")
+def api_config_set(updates: dict):
+    """Обновить значения в config.yaml (пока только простые ключи)."""
+    import re
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        for key, val in updates.items():
+            # Заменяем значение ключа (простой парсинг, одна строка)
+            pattern = rf"^{re.escape(key)}:\s*.*$"
+            replacement = f"{key}: {val}"
+            content = re.sub(pattern, replacement, content, flags=re.MULTILINE)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        # Перезагружаем конфиг в памяти
+        global CONFIG
+        CONFIG = load_config(CONFIG_PATH)
+        return {"ok": True, "updated": list(updates.keys())}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 @app.get("/", response_class=HTMLResponse)

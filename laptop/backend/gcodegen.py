@@ -51,6 +51,9 @@ class GCodeGenerator:
         elif self.m.origin_corner == "bottom-right":
             mx = self.m.work_width_mm - x
             my = y if self.m.y_inverted else self.m.work_height_mm - y
+
+        if self.m.x_inverted:
+            mx = self.m.work_width_mm - mx
         return round(mx, 3), round(my, 3)
 
     @staticmethod
@@ -59,12 +62,24 @@ class GCodeGenerator:
 
     # ---------- команды перо ----------
     def _pen_down_cmd(self) -> str:
+        # Если pen_inverted=True, то "перо вниз" физически =
+        # команде подъёма (и наоборот) — для станков с инвертированной осью Z
+        if self.p.pen_inverted:
+            return self.p.pen_up_cmd.format(
+                z_down=self.p.z_down_mm, z_up=self.p.z_up_mm,
+                z_feed=self.p.z_feed,
+            )
         return self.p.pen_down_cmd.format(
             z_down=self.p.z_down_mm, z_up=self.p.z_up_mm,
             z_feed=self.p.z_feed,
         )
 
     def _pen_up_cmd(self) -> str:
+        if self.p.pen_inverted:
+            return self.p.pen_down_cmd.format(
+                z_down=self.p.z_down_mm, z_up=self.p.z_up_mm,
+                z_feed=self.p.z_feed,
+            )
         return self.p.pen_up_cmd.format(
             z_down=self.p.z_down_mm, z_up=self.p.z_up_mm,
             z_feed=self.p.z_feed,
@@ -100,29 +115,34 @@ class GCodeGenerator:
         lines.append("")
 
         pen_is_down = False
-        first_stroke = True
 
         for stroke in all_strokes:
             if not stroke.points:
                 continue
             want_down = stroke.pen_down
+            pts = [self._machine_xy(pt.x, pt.y) for pt in stroke.points]
+
+            # Переключаем состояние перо на МЕСТЕ (без холостого хода X/Y).
+            # Холостой переезд между штрихами/буквами всегда выполняется с
+            # поднятым пером на скорости перемещения (G0, F travel).
             if want_down and not pen_is_down:
-                lines.append(self._pen_down_cmd())
+                lines.append(self._pen_down_cmd())  # опустить перо на месте
                 pen_is_down = True
             elif not want_down and pen_is_down:
-                lines.append(self._pen_up_cmd())
+                lines.append(self._pen_up_cmd())    # поднять перо на месте
                 pen_is_down = False
 
-            pts = [self._machine_xy(pt.x, pt.y) for pt in stroke.points]
             if want_down:
-                # рисуем: к первой точке опущенным пером, затем по контуру
-                lines.append(f"G1 X{self._fmt(pts[0][0])} Y{self._fmt(pts[0][1])} F{self.f.write}")
-                for pt in pts[1:]:
+                # Рисуем контур опущенным пером на скорости записи.
+                # Перо уже опущено в текущей точке; первый G1 — «в никуда»,
+                # если предыдущий холостой переход доставил нас к началу контура.
+                for pt in pts:
                     lines.append(f"G1 X{self._fmt(pt[0])} Y{self._fmt(pt[1])} F{self.f.write}")
             else:
-                # перо поднято: быстрый переезд
-                lines.append(f"G0 X{self._fmt(pts[0][0])} Y{self._fmt(pts[0][1])} F{self.f.travel}")
-            first_stroke = False
+                # Холостой переезд поднятым пером на скорости перемещения.
+                # Все точки штриха (включая цель переезда) выезжаем с поднятым пером.
+                for pt in pts:
+                    lines.append(f"G0 X{self._fmt(pt[0])} Y{self._fmt(pt[1])} F{self.f.travel}")
 
         # ---------- подвал ----------
         lines.append(self._pen_up_cmd())  # перо вверх в конце

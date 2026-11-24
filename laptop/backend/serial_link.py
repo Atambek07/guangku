@@ -85,6 +85,7 @@ class GrblLink:
         return out
 
     def connect(self, port: Optional[str] = None, baudrate: Optional[int] = None) -> dict:
+        need_broadcast = False
         with self._lock:
             if self._ser and self._ser.is_open:
                 return {"ok": True, "port": self._ser.port, "simulate": self.cfg.simulate}
@@ -94,7 +95,7 @@ class GrblLink:
             if self.cfg.simulate:
                 self._status.state = MachineState.CONNECTED
                 self._status.message = "Симуляционный режим (без железа)"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True, "port": "sim", "simulate": True, "message": self._status.message}
             try:
                 self._ser = serial.Serial(port, baudrate,
@@ -108,17 +109,22 @@ class GrblLink:
                 self._reader_thread.start()
                 self._status.state = MachineState.CONNECTED
                 self._status.message = f"Подключено к {port} @ {baudrate}"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True, "port": port, "simulate": False, "message": self._status.message}
             except serial.SerialException as exc:
                 self._status.state = MachineState.DISCONNECTED
                 self._status.message = f"Ошибка порта: {exc}"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": False, "error": str(exc)}
+        if need_broadcast:
+            self._broadcast()
 
     def disconnect(self) -> dict:
+        need_broadcast = False
         with self._lock:
-            self.stop_job()
+            self._queue.clear()
+            self._inflight = 0
+            self._acked.set()
             self._stop_reader = True
             self._stop_pump = True
             if self._ser and self._ser.is_open:
@@ -131,8 +137,10 @@ class GrblLink:
             self._inflight = 0
             self._status.state = MachineState.DISCONNECTED
             self._status.message = "Отключено"
+            need_broadcast = True
+        if need_broadcast:
             self._broadcast()
-            return {"ok": True}
+        return {"ok": True}
 
     # ---------- потоки ----------
     def _reader_loop(self) -> None:
@@ -153,34 +161,33 @@ class GrblLink:
 
     def _handle_grbl_line(self, text: str) -> None:
         t = text.strip()
+        need_broadcast = False
         with self._lock:
             if t == "ok":
                 self._inflight = max(0, self._inflight - 1)
                 self._acked.set()
                 self._status.buffer_ok = True
-                self._status.state = MachineState.IDLE
+                # Не ставим IDLE сразу — статус придет от GRBL через статус-репорт
                 self._status.message = "ok"
-                self._broadcast()
-                return
-            if t.startswith("error"):
+                need_broadcast = True
+            elif t.startswith("error"):
                 self._status.state = MachineState.ERROR
                 self._status.message = t
-                self._broadcast()
-                return
-            if t.startswith("alarm") or t.startswith("ALARM"):
+                need_broadcast = True
+            elif t.startswith("alarm") or t.startswith("ALARM"):
                 self._status.state = MachineState.ALARM
                 self._status.message = t
-                self._broadcast()
-                return
-            if t.startswith("<") and t.endswith(">"):
+                need_broadcast = True
+            elif t.startswith("<") and t.endswith(">"):
                 # GRBL статус: <Idle|MPos:...|WPos:...|...|...>
                 self._parse_status_report(t)
-                return
-            if t.startswith("["):
+                need_broadcast = True
+            elif t.startswith("["):
                 # сообщение printer/GRBL
                 self._status.message = t
-                self._broadcast()
-                return
+                need_broadcast = True
+        if need_broadcast:
+            self._broadcast()
 
     def _parse_status_report(self, report: str) -> None:
         # <Idle|MPos:0.000,0.000,0.000|WPos:0.000,0.000,0.000|...>
@@ -205,58 +212,103 @@ class GrblLink:
         self._status.state = state
         self._status.mpos = mpos
         self._status.wpos = wpos
-        if self._total_count > 0:
-            self._status.progress = round(100.0 * self._sent_count / self._total_count, 1)
-        self._broadcast()
-
-    def _pump_loop(self) -> None:
-        """Отправляет команды из очереди, соблюдая лимит незавершённых."""
-        while not self._stop_pump:
-            self._acked.wait(timeout=0.05)
-            with self._lock:
-                if self._paused_by_user or self._status.state in (MachineState.ALARM, MachineState.ERROR):
-                    continue
-                while self._queue and self._inflight < self.cfg.max_inflight:
-                    cmd = self._queue.popleft()
-                    try:
-                        if self.cfg.simulate:
-                            self._inflight += 1
-                            self._sent_count += 1
-                            self._acked.clear()
-                            # имитация выполнения
-                            threading.Timer(0.05, self._sim_ack).start()
-                        else:
-                            self._ser.write((cmd + "\n").encode("utf-8"))
-                            self._ser.flush()
-                            self._inflight += 1
-                            self._sent_count += 1
-                            self._acked.clear()
-                    except serial.SerialException as exc:
-                        self._status.state = MachineState.ERROR
-                        self._status.message = f"Ошибка записи: {exc}"
-                        self._broadcast()
-                        self._queue.clear()
-                        break
-            self._update_progress()
-
-    def _sim_ack(self) -> None:
-        with self._lock:
-            self._inflight = max(0, self._inflight - 1)
-            self._acked.set()
-            self._status.state = MachineState.IDLE if not self._queue else MachineState.RUN
-            self._update_progress()
-            self._broadcast()
-
-    def _update_progress(self) -> None:
+        # Обновляем прогресс на основе отправленных/всего команд
         if self._total_count > 0:
             self._status.progress = round(100.0 * self._sent_count / self._total_count, 1)
             self._status.line = self._sent_count
             self._status.total = self._total_count
+        self._broadcast()
+
+    def _pump_loop(self) -> None:
+        """Отправляет команды из очереди, соблюдая лимит незавершённых (flow control).
+
+        Работает бесконечно (daemon-поток): когда очередь пуста, просто ждёт
+        новые команды через _acked. Не останавливается после завершения задачи,
+        иначе следующие stream_gcode не стартуют.
+        """
+        while not self._stop_pump:
+            # Ждём подтверждения 'ok' или таймаут для проверки состояния
+            self._acked.wait(timeout=0.05)
+            self._acked.clear()
+            
+            need_broadcast = False
+            with self._lock:
+                # Проверяем паузу/алармы
+                if self._paused_by_user or self._status.state in (MachineState.ALARM, MachineState.ERROR):
+                    # всё равно продолжаем ждать, не выходим из цикла
+                    pass
+                else:
+                    # Отправляем пачку команд пока есть место в буфере GRBL
+                    sent_this_cycle = 0
+                    while self._queue and self._inflight < self.cfg.max_inflight:
+                        cmd = self._queue.popleft()
+                        try:
+                            if self.cfg.simulate:
+                                self._inflight += 1
+                                self._sent_count += 1
+                                # В режиме симуляции подтверждаем команду немедленно,
+                                # без создания threading.Timer на каждую команду.
+                                self._inflight = max(0, self._inflight - 1)
+                                self._acked.set()
+                            else:
+                                self._ser.write((cmd + "\n").encode("utf-8"))
+                                self._ser.flush()
+                                self._inflight += 1
+                                self._sent_count += 1
+                            sent_this_cycle += 1
+                        except serial.SerialException as exc:
+                            self._status.state = MachineState.ERROR
+                            self._status.message = f"Ошибка записи: {exc}"
+                            need_broadcast = True
+                            self._queue.clear()
+                            break
+                    
+                    if sent_this_cycle > 0:
+                        self._status.state = MachineState.RUN
+                        self._status.message = f"Отправлено {sent_this_cycle} команд (inflight: {self._inflight})"
+                        need_broadcast = True
+                
+            self._update_progress()
+            if need_broadcast:
+                self._broadcast()
+            
+            # Если очередь пуста и нет inflight — работа текущей задачи завершена,
+            # но pump loop не останавливаем, иначе следующие задачи не стартуют.
+            # Просто ждём новые команды через _acked.
+            need_broadcast = False
+            with self._lock:
+                if not self._queue and self._inflight == 0 and self._sent_count > 0:
+                    self._status.state = MachineState.IDLE
+                    self._status.message = "Завершено, ждём новые команды"
+                    need_broadcast = True
+                    # НЕ ставим _stop_pump = True — пусть поток ждёт следующие задачи
+            if need_broadcast:
+                self._broadcast()
+
+    def _sim_ack(self) -> None:
+        need_broadcast = False
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+            self._acked.set()
+            # Не меняем state здесь - pump loop сам обновит
+            self._update_progress()
+            need_broadcast = True
+        if need_broadcast:
+            self._broadcast()
+
+    def _update_progress(self) -> None:
+        if self._total_count > 0:
+            sent = min(self._sent_count, self._total_count)
+            self._status.progress = round(100.0 * sent / self._total_count, 1)
+            self._status.line = sent
+            self._status.total = self._total_count
 
     def _broadcast(self) -> None:
-        if self.on_status:
+        # Не держим лок при вызове колбэка, чтобы избежать дедлоков
+        cb = self.on_status
+        if cb:
             try:
-                self.on_status(self._status)
+                cb(self._status)
             except Exception:
                 pass
 
@@ -266,34 +318,55 @@ class GrblLink:
             return self._status
 
     def stream_gcode(self, gcode: str) -> dict:
-        """Поставить G-code на потоковую отправку (с контролем буфера)."""
+        """Поставить G-code на потоковую отправку (с контролем буфера).
+
+        Для больших файлов (сотни тысяч строк) команды загружаются в очередь
+        без создания лишних копий в памяти, а pump-loop отправляет их
+        последовательно с контролем буфера GRBL.
+        """
+        need_broadcast = False
         with self._lock:
             if not self.cfg.simulate and (not self._ser or not self._ser.is_open):
                 return {"ok": False, "error": "Нет соединения со станком"}
-            lines = [l.strip() for l in gcode.splitlines() if l.strip() and not l.startswith(";")]
-            # уберём заголовок/подвал не обязательно — отправляем как есть, кроме пустых/комментариев
+
+            # Разбиваем на строки, отбрасываем пустые и комментарии.
+            # Используем генератор, чтобы не хранить две копии одного и того же.
+            lines = [
+                l.strip()
+                for l in gcode.splitlines()
+                if l.strip() and not l.startswith(";")
+            ]
+            total = len(lines)
+            if total > 200_000:
+                self._status.message = (
+                    f"Внимание: очень большая задача ({total} команд), "
+                    f"отправка может занять долгое время"
+                )
             self._queue.extend(lines)
-            self._total_count = len(lines)
-            self._sent_count = 0
+            self._total_count += total  # накапливаем общее число команд всех задач
+            # _sent_count не сбрасываем — он продолжает накапливаться между задачами
             self._paused_by_user = False
+            self._stop_pump = False  # Всегда сбрасываем для новой задачи
             self._status.state = MachineState.RUN if lines else MachineState.IDLE
             self._status.progress = 0.0
-            self._status.message = f"Отправляется {len(lines)} команд"
+            self._status.message = f"Отправляется {total} команд"
             if not self._pump_thread or not self._pump_thread.is_alive():
-                self._stop_pump = False
                 self._pump_thread = threading.Thread(target=self._pump_loop, daemon=True)
                 self._pump_thread.start()
             self._acked.set()  # разбудить pump
+            need_broadcast = True
+        if need_broadcast:
             self._broadcast()
-            return {"ok": True, "queued": len(lines)}
+        return {"ok": True, "queued": total}
 
     def pause(self) -> dict:
+        need_broadcast = False
         with self._lock:
             self._paused_by_user = True
             if self.cfg.simulate:
                 self._status.state = MachineState.HOLD
                 self._status.message = "Пауза (симуляция)"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True}
             if self._ser and self._ser.is_open:
                 try:
@@ -303,16 +376,19 @@ class GrblLink:
                     return {"ok": False, "error": str(exc)}
             self._status.state = MachineState.HOLD
             self._status.message = "Пауза (feed hold)"
+            need_broadcast = True
+        if need_broadcast:
             self._broadcast()
-            return {"ok": True}
+        return {"ok": True}
 
     def resume(self) -> dict:
+        need_broadcast = False
         with self._lock:
             self._paused_by_user = False
             if self.cfg.simulate:
                 self._status.state = MachineState.RUN if self._queue else MachineState.IDLE
                 self._acked.set()
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True}
             if self._ser and self._ser.is_open:
                 try:
@@ -322,11 +398,14 @@ class GrblLink:
                     return {"ok": False, "error": str(exc)}
             self._status.state = MachineState.RUN if self._queue else MachineState.IDLE
             self._status.message = "Возобновлено"
+            need_broadcast = True
+        if need_broadcast:
             self._broadcast()
-            return {"ok": True}
+        return {"ok": True}
 
     def stop(self) -> dict:
         """Жёсткая остановка (сброс GRBL)."""
+        need_broadcast = False
         with self._lock:
             self._paused_by_user = False
             self._queue.clear()
@@ -335,7 +414,7 @@ class GrblLink:
             if self.cfg.simulate:
                 self._status.state = MachineState.IDLE
                 self._status.message = "Стоп (симуляция)"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True}
             if self._ser and self._ser.is_open:
                 try:
@@ -349,8 +428,10 @@ class GrblLink:
             self._status.state = MachineState.IDLE
             self._status.progress = 0.0
             self._status.message = "Стоп / сброс"
+            need_broadcast = True
+        if need_broadcast:
             self._broadcast()
-            return {"ok": True}
+        return {"ok": True}
 
     def home(self) -> dict:
         return self._send_raw("$H")
@@ -373,11 +454,16 @@ class GrblLink:
         return self._send_raw(CONFIG.pen.pen_up_cmd.format(
             z_down=CONFIG.pen.z_down_mm, z_up=CONFIG.pen.z_up_mm, z_feed=CONFIG.pen.z_feed))
 
+    def send_raw(self, cmd: str) -> dict:
+        """Отправить произвольную G-команду (публичный метод для теста оси Z)."""
+        return self._send_raw(cmd)
+
     def _send_raw(self, cmd: str) -> dict:
+        need_broadcast = False
         with self._lock:
             if self.cfg.simulate:
                 self._status.message = f"Симуляция: {cmd}"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True}
             if not self._ser or not self._ser.is_open:
                 return {"ok": False, "error": "Нет соединения"}
@@ -385,7 +471,9 @@ class GrblLink:
                 self._ser.write((cmd + "\n").encode("utf-8"))
                 self._ser.flush()
                 self._status.message = f"Отправлено: {cmd}"
-                self._broadcast()
+                need_broadcast = True
                 return {"ok": True}
             except serial.SerialException as exc:
                 return {"ok": False, "error": str(exc)}
+        if need_broadcast:
+            self._broadcast()

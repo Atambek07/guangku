@@ -1,0 +1,47 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
+.venv/
+env/
+
+# ---------- Runtime data (генерируется при работе) ----------
+laptop/gcode/
+laptop/output/
+laptop/logs/
+laptop/critic_report.json
+phone/critic_report.json
+*.nc
+
+# ---------- Шрифты ----------
+# Свои .ttf/.otf кладите в laptop/fonts/ — в репозитории только Eskal.ttf
+laptop/fonts/*.ttf
+laptop/fonts/*.otf
+!laptop/fonts/Eskal.ttf
+
+# ---------- Старые копии бэкенда в phone/ (актуальный код — laptop/backend/) ----------
+phone/*.py
+
+# ---------- IDE ----------
+.idea/
+*.iml
+.vscode/
+
+# ---------- Android / Gradle ----------
+.gradle/
+build/
+.kotlin/
+local.properties
+gradle-daemon-jvm.properties
+captures/
+*.apk
+*.aab
+
+# ---------- OS ----------
+.DS_Store
+Thumbs.db

@@ -57,7 +57,12 @@ def scan_fonts(fonts_dir: str = FONTS_DIR) -> List[FontInfo]:
         try:
             font = TTFont(path, fontNumber=0)
             info.units_per_em = int(font["head"].unitsPerEm)
-            cmap = font.getBestCmap()
+            # Собираем cmap из ВСЕХ субтаблиц (не только getBestCmap), чтобы
+            # не пропустить кириллицу, которая лежит в другой субтаблице.
+            cmap: dict = {}
+            if "cmap" in font:
+                for table in font["cmap"].tables:
+                    cmap.update(table.cmap)
             present = [c for c in range(CYRILLIC_START, CYRILLIC_END) if c in cmap]
             info.cyrillic_present = len(present)
             info.cyrillic_coverage = round(100.0 * len(present) / CYRILLIC_COUNT, 1)

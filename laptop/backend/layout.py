@@ -38,6 +38,12 @@ class Preset:
     slant_deg: float = CONFIG.default_slant_deg
     red_line_indent_mm: float = 5.0  # отступ первой строки абзаца
     font_name: str = ""
+    baseline_shift_mm: float = CONFIG.default_baseline_shift_mm
+    scale_x: float = CONFIG.default_scale_x
+    scale_y: float = CONFIG.default_scale_y
+    handwriting_jitter_mm: float = CONFIG.default_handwriting_jitter_mm
+    baseline_jitter_mm: float = CONFIG.default_baseline_jitter_mm
+    render_mode: str = "contour"  # contour | centerline | hershey
 
 
 @dataclass
@@ -68,28 +74,30 @@ def load_presets(presets_dir: str = "presets") -> List[Preset]:
             name="Тетрадь в клетку (5×5 мм)",
             kind="grid",
             cell_size_mm=5.0,
-            font_size_mm=6.0,
-            line_height_mm=5.0,
+            font_size_mm=3.8,   # буква влезает в клетку 5×5 мм с отступом
+            line_height_mm=5.0, # строго по высоте клетки
             margin_left_mm=8.0,
             margin_right_mm=8.0,
             margin_top_mm=8.0,
             margin_bottom_mm=8.0,
-            tracking_mm=0.8,
+            tracking_mm=0.5,    # уже интервалы, чтобы не вылезать за границы клетки
             red_line_indent_mm=5.0,
+            render_mode="contour",  # пользовательский TTF шрифт (как на A4), а не Hershey
         ),
         Preset(
             id="notebook_grid_7mm",
             name="Тетрадь в клетку (7×7 мм)",
             kind="grid",
             cell_size_mm=7.0,
-            font_size_mm=8.0,
-            line_height_mm=7.0,
+            font_size_mm=5.2,   # буква влезает в клетку 7×7 мм с отступом
+            line_height_mm=7.0, # строго по высоте клетки
             margin_left_mm=10.0,
             margin_right_mm=10.0,
             margin_top_mm=10.0,
             margin_bottom_mm=10.0,
-            tracking_mm=1.0,
+            tracking_mm=0.6,
             red_line_indent_mm=7.0,
+            render_mode="contour",  # пользовательский TTF шрифт
         ),
         Preset(
             id="notebook_lined",
@@ -104,6 +112,7 @@ def load_presets(presets_dir: str = "presets") -> List[Preset]:
             margin_bottom_mm=12.0,
             tracking_mm=1.0,
             red_line_indent_mm=8.0,
+            render_mode="contour",  # пользовательский TTF шрифт
         ),
         Preset(
             id="notebook_blank",
@@ -117,6 +126,7 @@ def load_presets(presets_dir: str = "presets") -> List[Preset]:
             margin_bottom_mm=12.0,
             tracking_mm=1.0,
             red_line_indent_mm=10.0,
+            render_mode="contour",  # пользовательский TTF шрифт
         ),
         Preset(
             id="a4",
@@ -132,6 +142,7 @@ def load_presets(presets_dir: str = "presets") -> List[Preset]:
             margin_bottom_mm=15.0,
             tracking_mm=1.2,
             red_line_indent_mm=10.0,
+            render_mode="contour",
         ),
     ]
     # Дополнительные JSON-пресеты из папки (опционально)
@@ -213,7 +224,8 @@ class LayoutEngine:
         engine = GlyphEngine(self.font_path,
                              font_size_mm=p.font_size_mm,
                              tracking_mm=p.tracking_mm,
-                             slant_deg=p.slant_deg)
+                             slant_deg=p.slant_deg,
+                             page_y_down=True)  # страница: Y вниз от верхнего левого угла
         get_width = lambda ch: engine.advance_mm(ch) - engine.tracking_mm
 
         pages: List[Page] = []
@@ -249,7 +261,14 @@ class LayoutEngine:
                     font_size_mm=p.font_size_mm,
                     tracking_mm=p.tracking_mm,
                     slant_deg=p.slant_deg,
+                    baseline_shift_mm=p.baseline_shift_mm,
+                    scale_x=p.scale_x,
+                    scale_y=p.scale_y,
+                    handwriting_jitter_mm=p.handwriting_jitter_mm,
+                    baseline_jitter_mm=p.baseline_jitter_mm,
                     start_x=x, start_y=y_line,
+                    render_mode=p.render_mode,
+                    page_y_down=True,  # страница Y вниз
                 )
                 cur_page.strokes.extend(word_strokes)
                 chars += len(w)
@@ -300,8 +319,15 @@ class LayoutEngine:
                             font_size_mm=p.font_size_mm,
                             tracking_mm=p.tracking_mm,
                             slant_deg=p.slant_deg,
+                            baseline_shift_mm=p.baseline_shift_mm,
+                            scale_x=p.scale_x,
+                            scale_y=p.scale_y,
+                            handwriting_jitter_mm=p.handwriting_jitter_mm,
+                            baseline_jitter_mm=p.baseline_jitter_mm,
                             start_x=p.margin_left_mm + indent,
                             start_y=y,
+                            render_mode=p.render_mode,
+                            page_y_down=True,  # страница Y вниз
                         )
                         cur_page.strokes.extend(word_strokes)
                         char_counter_total += len(part)
@@ -384,15 +410,18 @@ class LayoutEngine:
                 f'<g id="page{pg.page_no}" transform="translate(0,{ (pg.page_no-1) * 10 })">'
             )
             parts.append(
-                f'<rect x="{pg.width_mm}" y="0" width="{pg.height_mm}" '
-                f'height="{pg.height_mm}" fill="none" stroke="#ddd" stroke-width="0.5"/>'
+                f'<rect x="{self.p.margin_left_mm}" y="{self.p.margin_top_mm}" '
+                f'width="{pg.width_mm - self.p.margin_left_mm - self.p.margin_right_mm}" '
+                f'height="{pg.height_mm - self.p.margin_top_mm - self.p.margin_bottom_mm}" '
+                f'fill="none" stroke="#ddd" stroke-width="0.5"/>'
             )
             # сетка/разметка под preset
             if self.p.kind == "grid":
                 cs = self.p.cell_size_mm
                 for gx in range(int(self.p.margin_left_mm), int(pg.width_mm - self.p.margin_right_mm), int(cs)):
                     parts.append(f'<line x1="{gx}" y1="{self.p.margin_top_mm}" x2="{gx}" y2="{pg.height_mm - self.p.margin_bottom_mm}" stroke="#eee" stroke-width="0.3"/>')
-                for gy in range(int(self.p.margin_top_mm), int(pg.height_mm - self.p.margin_bottom_mm), int(cs)):
+                # Start horizontal lines one cell down from top margin to avoid top border line
+                for gy in range(int(self.p.margin_top_mm) + int(cs), int(pg.height_mm - self.p.margin_bottom_mm), int(cs)):
                     parts.append(f'<line x1="{self.p.margin_left_mm}" y1="{gy}" x2="{pg.width_mm - self.p.margin_right_mm}" y2="{gy}" stroke="#eee" stroke-width="0.3"/>')
             for s in pg.strokes:
                 pts = " ".join(f"{pt.x},{pt.y}" for pt in s.points)

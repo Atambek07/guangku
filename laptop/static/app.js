@@ -89,6 +89,11 @@ async function doLayout(){
     line_height_mm: parseFloat(el("in-line-height").value)||14,
     tracking_mm: parseFloat(el("in-tracking").value)||1,
     slant_deg: parseFloat(el("in-slant").value)||0,
+    baseline_shift_mm: parseFloat(el("in-baseline").value)||0,
+    scale_x: parseFloat(el("in-scale-x").value)||1,
+    scale_y: parseFloat(el("in-scale-y").value)||1,
+    handwriting_jitter_mm: parseFloat(el("in-jitter").value)||0,
+    baseline_jitter_mm: parseFloat(el("in-baseline-jitter").value)||0,
     margin_left_mm: parseFloat(el("in-ml").value)||10,
     margin_right_mm: parseFloat(el("in-mr").value)||10,
     margin_top_mm: parseFloat(el("in-mt").value)||12,
@@ -162,7 +167,7 @@ el("file-svg").addEventListener("change",async(e)=>{
   el("hint-svg").textContent = "Файл готов к предпросмотру.";
 });
 
-// drag & drop визуал
+// drag & drop визуал для SVG
 const drop = el("file-drop");
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,(e)=>{e.preventDefault(); drop.classList.add("drag-over");}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,(e)=>{e.preventDefault(); drop.classList.remove("drag-over");}));
@@ -174,6 +179,44 @@ drop.addEventListener("drop",async(e)=>{
   el("file-info").innerHTML = '<strong>Загружен:</strong> '+f.name+' ('+text.length+' байт)';
   el("hint-svg").textContent = "Файл готов к предпросмотру.";
 });
+
+// Загрузка шрифта
+const fontDrop = el("font-drop");
+const fontFile = el("file-font");
+const fontInfo = el("font-info");
+
+fontDrop.addEventListener("click", () => fontFile.click());
+fontFile.addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if(!f) return;
+  await uploadFont(f);
+});
+
+["dragenter","dragover"].forEach(ev=>fontDrop.addEventListener(ev,(e)=>{e.preventDefault(); fontDrop.classList.add("drag-over");}));
+["dragleave","drop"].forEach(ev=>fontDrop.addEventListener(ev,(e)=>{e.preventDefault(); fontDrop.classList.remove("drag-over");}));
+fontDrop.addEventListener("drop", async(e)=>{
+  const f = e.dataTransfer.files[0]; if(!f) return;
+  await uploadFont(f);
+});
+
+async function uploadFont(file){
+  if(!file.name.toLowerCase().endsWith('.ttf') && !file.name.toLowerCase().endsWith('.otf')){
+    alert('Нужен файл .ttf или .otf');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  try{
+    const r = await fetch(API+'/fonts/upload',{method:'POST',body:fd});
+    const d = await r.json();
+    if(!d.ok) throw new Error(d.error||'ошибка');
+    fontInfo.style.display = 'block';
+    fontInfo.innerHTML = '<strong>Загружен:</strong> '+d.filename;
+    el("hint-layout").textContent = 'Шрифт загружен: '+d.filename+'. Обновите список шрифтов.';
+    await loadFonts(); // обновим список
+  }catch(e){
+    alert('Ошибка загрузки шрифта: '+e.message);
+  }
+}
 
 async function svgPreview(){
   if(!svgText){ alert("Загрузите SVG-файл."); return; }
@@ -228,12 +271,23 @@ async function refreshPorts(){
     const d = await r.json();
     const sel = el("sel-port");
     sel.innerHTML = "";
-    (d.ports||[]).forEach(p=>{
+    const ports = d.ports||[];
+    let selected = false;
+    ports.forEach(p=>{
       const o = document.createElement("option");
       o.value = p.device;
       o.textContent = p.device + " — " + (p.description||"");
+      // По умолчанию выбираем /dev/ttyUSB0
+      if(p.device === "/dev/ttyUSB0"){
+        o.selected = true;
+        selected = true;
+      }
       sel.appendChild(o);
     });
+    // Если ttyUSB0 не найден, выбираем первый доступный
+    if(!selected && ports.length > 0){
+      sel.value = ports[0].device;
+    }
   }catch(e){ console.error(e); }
 }
 
@@ -292,6 +346,17 @@ el("btn-resume").addEventListener("click",()=>cmdPOST("/serial/resume"));
 el("btn-stop").addEventListener("click",()=>cmdPOST("/serial/stop"));
 el("btn-pen-down").addEventListener("click",()=>cmdPOST("/serial/pen_down"));
 el("btn-pen-up").addEventListener("click",()=>cmdPOST("/serial/pen_up"));
+el("btn-z-test").addEventListener("click",()=>{
+  const cmd = el("in-z-cmd").value.trim();
+  if(!cmd) return;
+  fetch(API+"/serial/raw",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cmd})})
+    .then(r=>r.json())
+    .then(d=>{
+      if(d.ok) el("hint-layout").textContent = "Отправлено: "+cmd;
+      else alert("Ошибка: "+(d.error||"неизвестно"));
+    })
+    .catch(e=>alert("Ошибка: "+e.message));
+});
 el("jog-x-plus").addEventListener("click",()=>jog("X",1));
 el("jog-x-minus").addEventListener("click",()=>jog("X",-1));
 el("jog-y-plus").addEventListener("click",()=>jog("Y",1));
@@ -314,9 +379,24 @@ async function loadConfigView(){
     const r = await fetch("/config.yaml");
     const t = await r.text();
     el("cfg-view").textContent = t || "config.yaml не найден";
+    // Парсим простые значения из YAML
+    const xm = t.match(/x_inverted:\s*(true|false)/);
+    const ym = t.match(/y_inverted:\s*(true|false)/);
+    if(xm) el("sel-x-inverted").value = xm[1];
+    if(ym) el("sel-y-inverted").value = ym[1];
   }catch(e){ el("cfg-view").textContent = "Не удалось загрузить config.yaml"; }
 }
 el("btn-reload-config").addEventListener("click", loadConfigView);
+
+// Сохранить направление осей
+el("sel-x-inverted").addEventListener("change", async()=>{
+  const val = el("sel-x-inverted").value;
+  await fetch("/api/config/set",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({x_inverted:val==="true"})});
+});
+el("sel-y-inverted").addEventListener("change", async()=>{
+  const val = el("sel-y-inverted").value;
+  await fetch("/api/config/set",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({y_inverted:val==="true"})});
+});
 
 // ---------- текстовый счетчик ----------
 el("txt-content").addEventListener("input",()=>{

@@ -1,11 +1,11 @@
 plugins {
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.android' version '2.0.20'
 }
 
 android {
     namespace "com.guangku.plotter"
-    compileSdk 34
+    compileSdk 35
 
     defaultConfig {
         applicationId "com.guangku.plotter"
@@ -39,15 +39,23 @@ android {
     }
 }
 
+// Force a single Kotlin stdlib version so transitive deps (e.g. 2.2.10)
+// don't end up on the compile classpath with a mismatched metadata version.
+configurations.all {
+    resolutionStrategy {
+        force 'org.jetbrains.kotlin:kotlin-stdlib:2.0.20'
+    }
+}
+
 dependencies {
-    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:2.0.20"
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.2'
 
     // USB Serial для связи с плоттером через OTG (GRBL)
-    implementation 'com.github.mik3y:usb-serial-for-android:4.3'
+    implementation 'com.github.mik3y:usb-serial-for-android:3.12.0'
 
     // Встроенный веб-сервер на телефоне (отдаёт тот же HTML/JS интерфейс)
     implementation 'org.nanohttpd:nanohttpd:2.3.1'

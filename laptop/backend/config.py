@@ -48,6 +48,7 @@ class MachineConfig:
     work_height_mm: float = 300.0      # высота рабочей зоны (по ТЗ 21×30 см = 210×300 мм)
     origin_corner: str = "top-left"    # где ноль (0,0): top-left | bottom-left
     y_inverted: bool = True            # инвертировать ось Y в G-code (Y вниз по листу)
+    x_inverted: bool = False           # инвертировать ось X (если текст пишется зеркально)
     homing_enabled: bool = True        # поддерживает ли GRBL хoming ($H)
     # Координата/Home смещение после сброса нуля (G92/G10), мм:
     zero_offset_x: float = 0.0
@@ -67,6 +68,8 @@ class PenConfig:
     # Альтернативные команды для режимов servo/spindle (формируются f-строкой):
     pen_down_cmd: str = "G1 Z{z_down} F{z_feed}"
     pen_up_cmd: str = "G1 Z{z_up} F{z_feed}"
+    pen_inverted: bool = False                     # True — если перо работает наоборот
+                                                    # (опускание команды поднимает и наоборот)
 
 
 @dataclass
@@ -91,9 +94,14 @@ class AppConfig:
     # Размер шрифта по умолчанию, мм (высота прописной буквы approx)
     default_font_size_mm: float = 8.0
     default_line_height_mm: float = 14.0
-    default_tracking_mm: float = 1.0   # интервал между буквами (追踪)
+    default_tracking_mm: float = 1.0   # интервал между буквами
     default_word_spacing_mm: float = 2.5
     default_slant_deg: float = 0.0     # наклон шрифта (вариативный курсив), градусы
+    default_baseline_shift_mm: float = 0.0  # смещение базовой линии, мм
+    default_scale_x: float = 1.0       # масштаб шрифта по горизонтали
+    default_scale_y: float = 1.0       # масштаб шрифта по вертикали
+    default_handwriting_jitter_mm: float = 0.15  # случайный шум точек для эффекта рукописного текста (мм)
+    default_baseline_jitter_mm: float = 0.3      # случайное смещение каждой строки по вертикали (мм)
 
 
 def load_config(path: str = CONFIG_PATH) -> AppConfig:
